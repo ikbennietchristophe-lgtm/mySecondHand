@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { User } from "firebase/auth";
-import { initAuth, googleSignIn, logout } from "./auth";
+import { initAuth, googleSignIn, googleSignInRedirect, logout } from "./auth";
 import { Folder, AnalysisReport } from "./types";
 import { Header } from "./components/Header";
 import { AuthSelection } from "./components/AuthSelection";
@@ -13,6 +13,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [authMode, setAuthMode] = useState<"detecting" | "firebase" | "worker">("detecting");
   
   const [folders, setFolders] = useState<Folder[]>([]);
   const [mainFolderId, setMainFolderId] = useState<string | null>(null);
@@ -23,26 +24,66 @@ export default function App() {
   const [report, setReport] = useState<AnalysisReport | null>(null);
   const [selectedFolderName, setSelectedFolderName] = useState<string>("");
 
-  // Initialize auth state listener on load
+  // Detect environment and configure appropriate Auth mode
   useEffect(() => {
-    const unsubscribe = initAuth(
-      (currentUser, accessToken) => {
-        setUser(currentUser);
-        setToken(accessToken);
-        setIsAuthenticated(true);
-        fetchFolders(accessToken);
-      },
-      () => {
-        setUser(null);
-        setToken(null);
-        setIsAuthenticated(false);
+    let firebaseUnsubscribe: (() => void) | null = null;
+
+    const detectEnvironment = async () => {
+      try {
+        console.log("Checking api backend to auto-detect environment...");
+        const response = await fetch("/api/folders");
+        const data = await response.json().catch(() => ({}));
+
+        if (response.ok) {
+          // 200 OK without token: We are connected to Cloudflare Worker with a valid session!
+          console.log("Auto-detected Cloudflare Worker environment. Session is active.");
+          setAuthMode("worker");
+          setIsAuthenticated(true);
+          setFolders(data.folders || []);
+          setMainFolderId(data.mainFolderId || null);
+        } else if (response.status === 401 && data.error === "AuthRequired") {
+          // 401 AuthRequired: We are on Cloudflare Worker, but needs authorization
+          console.log("Auto-detected Cloudflare Worker environment. Authorization is required.");
+          setAuthMode("worker");
+          setIsAuthenticated(false);
+        } else {
+          // Any other error (like local Express server requiring a Bearer token)
+          console.log("Auto-detected Local/Firebase environment.");
+          setAuthMode("firebase");
+          firebaseUnsubscribe = setupFirebase();
+        }
+      } catch (err) {
+        console.warn("Error detecting environment, falling back to Firebase Auth mode:", err);
+        setAuthMode("firebase");
+        firebaseUnsubscribe = setupFirebase();
       }
-    );
-    return () => unsubscribe();
+    };
+
+    const setupFirebase = () => {
+      return initAuth(
+        (currentUser, accessToken) => {
+          setUser(currentUser);
+          setToken(accessToken);
+          setIsAuthenticated(true);
+          fetchFoldersForFirebase(accessToken);
+        },
+        () => {
+          setUser(null);
+          setToken(null);
+          setIsAuthenticated(false);
+        }
+      );
+    };
+
+    detectEnvironment();
+
+    return () => {
+      if (firebaseUnsubscribe) firebaseUnsubscribe();
+    };
   }, []);
 
-  // Fetch folders from Google Drive
-  const fetchFolders = async (accessToken: string) => {
+  // Fetch folders for Firebase flow
+  const fetchFoldersForFirebase = async (accessToken: string) => {
     setIsLoadingFolders(true);
     setErrorMessage(null);
     try {
@@ -54,7 +95,6 @@ export default function App() {
 
       if (!response.ok) {
         if (response.status === 401) {
-          // Token might be expired
           handleLogout();
           throw new Error("Sessie is verlopen. Log opnieuw in om door te gaan.");
         }
@@ -72,19 +112,75 @@ export default function App() {
     }
   };
 
+  // Generic load folders function (works in both worker & firebase mode)
+  const loadFolders = async () => {
+    setIsLoadingFolders(true);
+    setErrorMessage(null);
+    try {
+      const headers: Record<string, string> = {};
+      if (authMode === "firebase" && token) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+
+      const response = await fetch("/api/folders", { headers });
+
+      if (!response.ok) {
+        if (response.status === 401) {
+          if (authMode === "firebase") {
+            handleLogout();
+            throw new Error("Je sessie is verlopen of ongeldig. Log opnieuw in.");
+          } else {
+            setIsAuthenticated(false);
+            throw new Error("Google Drive is niet gekoppeld. Gelieve opnieuw te verbinden.");
+          }
+        }
+        throw new Error("Mislukt om mappen op te halen uit Google Drive.");
+      }
+
+      const data = await response.json();
+      setFolders(data.folders || []);
+      setMainFolderId(data.mainFolderId || null);
+    } catch (err: any) {
+      console.error("Error loading folders:", err);
+      setErrorMessage(err.message || "Er is een fout opgetreden bij het laden van de mappen.");
+    } finally {
+      setIsLoadingFolders(false);
+    }
+  };
+
   const handleLogin = async () => {
     setErrorMessage(null);
+    if (authMode === "worker") {
+      // Direct redirect to worker OAuth login page (avoids popups getting blocked or vanishing!)
+      window.location.href = "/api/auth/login";
+      return;
+    }
+
     try {
       const result = await googleSignIn();
       if (result) {
         setUser(result.user);
         setToken(result.accessToken);
         setIsAuthenticated(true);
-        fetchFolders(result.accessToken);
+        fetchFoldersForFirebase(result.accessToken);
       }
     } catch (err: any) {
       console.error("Login failed:", err);
-      setErrorMessage("Koppelen met Google Account mislukt. Probeer het opnieuw.");
+      if (err.code === "auth/popup-blocked" || err.code === "auth/popup-closed-by-user") {
+        setErrorMessage("De inlog-popup is geblokkeerd of vroegtijdig gesloten. Gebruik 'Inloggen via Redirect' hieronder.");
+      } else {
+        setErrorMessage("Koppelen met Google Account mislukt. Popup geblokkeerd? Probeer de 'Inloggen via Redirect' knop.");
+      }
+    }
+  };
+
+  const handleLoginRedirect = async () => {
+    setErrorMessage(null);
+    try {
+      await googleSignInRedirect();
+    } catch (err: any) {
+      console.error("Redirect login failed:", err);
+      setErrorMessage("Koppelen via redirect mislukt. Probeer het opnieuw.");
     }
   };
 
@@ -104,20 +200,22 @@ export default function App() {
   };
 
   const handleAnalyzeFolder = async (folderId: string) => {
-    if (!token) return;
-    
     const folderName = folders.find((f) => f.id === folderId)?.name || "Geselecteerde Map";
     setSelectedFolderName(folderName);
     setCurrentScreen("loading");
     setErrorMessage(null);
 
     try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (authMode === "firebase" && token) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+
       const response = await fetch("/api/analyze", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
+        headers,
         body: JSON.stringify({ folderId }),
       });
 
@@ -125,7 +223,11 @@ export default function App() {
 
       if (!response.ok) {
         if (response.status === 401) {
-          handleLogout();
+          if (authMode === "firebase") {
+            handleLogout();
+          } else {
+            setIsAuthenticated(false);
+          }
           throw new Error("Je Google sessie is verlopen of ongeldig. Log opnieuw in om Google Drive te verbinden.");
         }
         throw new Error(data.error || "Er is een fout opgetreden bij het analyseren van de afbeeldingen.");
@@ -182,10 +284,12 @@ export default function App() {
             <AuthSelection
               isAuthenticated={isAuthenticated}
               onLogin={handleLogin}
+              onLoginRedirect={handleLoginRedirect}
+              authMode={authMode}
               isLoadingFolders={isLoadingFolders}
               folders={folders}
               mainFolderId={mainFolderId}
-              onFetchFolders={() => token && fetchFolders(token)}
+              onFetchFolders={loadFolders}
               onAnalyzeFolder={handleAnalyzeFolder}
             />
           )}
