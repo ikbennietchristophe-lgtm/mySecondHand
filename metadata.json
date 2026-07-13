@@ -1,0 +1,8 @@
+{
+  "name": "Tweedehands Advertentie Generator",
+  "description": "Genereer e-commerce advertentieteksten en prijsindicaties op basis van productfoto's in Google Drive met live marktonderzoek.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
